@@ -618,5 +618,24 @@ export const createMcpServer = (): McpServer => {
 		}
 	);
 
+	tool(
+		"mobile_get_log",
+		"Get device logs with optional filtering. For iOS simulators, gets logs from running apps using log show command. For iOS physical devices, gets system logs. For Android devices, gets logcat output.",
+		{
+			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
+			timeWindow: z.string().optional().describe("Time window to look back (e.g., '5m' for 5 minutes, '1h' for 1 hour). Defaults to '1m'"),
+			filter: z.string().optional().describe("Filter logs containing this query (case-insensitive). For Android: supports 'package:mine <query>' (user apps only), 'package:com.app.bundle <query>' (specific app), or '<query>' (text search). For iOS: simple text search only."),
+			process: z.string().optional().describe("Filter logs to a specific process/app bundle ID (e.g., 'com.ramp.Ramp.ios'). Can be combined with 'filter' for text search within that process. If not provided, attempts to auto-detect running user apps.")
+		},
+		async ({ device, timeWindow, filter, process }) => {
+			const robot = getRobotFromDevice(device);
+			const logs = await robot.getDeviceLogs({ timeWindow, filter, process });
+			const filterText = filter ? ` (filtered by: ${filter})` : "";
+			const processText = process ? ` (process: ${process})` : "";
+			const timeText = timeWindow ? ` from last ${timeWindow}` : "";
+			return `Device logs${timeText}${filterText}${processText}:\n${logs}`;
+		}
+	);
+
 	return server;
 };
