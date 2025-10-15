@@ -95,6 +95,10 @@ export class Simctl implements Robot {
 		// alternative: return this.simctl("io", this.simulatorUuid, "screenshot", "-");
 	}
 
+	public async getScreenshotBooted(): Promise<Buffer> {
+		return this.simctl("io", "booted", "screenshot", "-");
+	}
+
 	public async openUrl(url: string) {
 		const wda = await this.wda();
 		await wda.openUrl(url);
@@ -105,8 +109,16 @@ export class Simctl implements Robot {
 		this.simctl("launch", this.simulatorUuid, packageName);
 	}
 
+	public async launchAppBooted(packageName: string) {
+		this.simctl("launch", "booted", packageName);
+	}
+
 	public async terminateApp(packageName: string) {
 		this.simctl("terminate", this.simulatorUuid, packageName);
+	}
+
+	public async terminateAppBooted(packageName: string) {
+		this.simctl("terminate", "booted", packageName);
 	}
 
 	private findAppBundle(dir: string): string | null {
@@ -215,6 +227,19 @@ export class Simctl implements Robot {
 		}));
 	}
 
+	public async listAppsBooted(): Promise<InstalledApp[]> {
+		const text = this.simctl("listapps", "booted").toString();
+		const result = execFileSync("plutil", ["-convert", "json", "-o", "-", "-r", "-"], {
+			input: text,
+		});
+
+		const output = JSON.parse(result.toString()) as Record<string, AppInfo>;
+		return Object.values(output).map(app => ({
+			packageName: app.CFBundleIdentifier,
+			appName: app.CFBundleDisplayName,
+		}));
+	}
+
 	public async getScreenSize(): Promise<ScreenSize> {
 		const wda = await this.wda();
 		return wda.getScreenSize();
@@ -268,5 +293,68 @@ export class Simctl implements Robot {
 	public async getOrientation(): Promise<Orientation> {
 		const wda = await this.wda();
 		return wda.getOrientation();
+	}
+
+	public async getDeviceLogs(options?: { timeWindow?: string; filter?: string; process?: string }): Promise<string> {
+		const timeWindow = options?.timeWindow || "1m";
+		const filter = options?.filter;
+		const processFilter = options?.process;
+		const deviceUuid = this.simulatorUuid;
+
+		let predicate = "";
+		let currentApp: string | null = null;
+
+		// If a specific process is provided, use that
+		if (processFilter) {
+			currentApp = processFilter;
+			predicate = `subsystem == "${processFilter}"`;
+		} else {
+			// Try to detect currently running user apps from installed apps
+			try {
+				const runningApps = await this.listApps();
+
+				// Filter to non-Apple user apps
+				const userApps = runningApps
+					.map((app: InstalledApp) => app.packageName)
+					.filter((appId: string) => !appId.startsWith("com.apple.") && appId.includes("."));
+
+				if (userApps.length > 0) {
+					// For now, just use the first user app found
+					// In the future, we could try to detect which is actually running
+					currentApp = userApps[0];
+					predicate = `subsystem == "${currentApp}"`;
+				}
+			} catch (error) {
+				// Failed to get apps, continue with fallback
+			}
+
+			// If no user app detected, use broader filter for non-Apple apps
+			if (!predicate) {
+				predicate = "subsystem CONTAINS \"com.\" AND NOT subsystem BEGINSWITH \"com.apple.\"";
+			}
+		}
+		if (filter) {
+			predicate += ` AND composedMessage CONTAINS[c] "${filter}"`;
+		}
+
+		const args = [
+			"spawn", deviceUuid, "log", "show",
+			"--last", timeWindow,
+			"--predicate", predicate,
+			"--info",
+			"--debug"
+		];
+
+		try {
+			const logs = this.simctl(...args).toString();
+			const appInfo = currentApp ? ` (focused on: ${currentApp})` : " (all non-Apple apps)";
+			const debugInfo = `DEBUG: Using predicate: ${predicate}${appInfo}\n\n`;
+			return `${debugInfo}${logs}`;
+		} catch (error) {
+			if (error instanceof Error && error.message.includes("No logging subsystem")) {
+				return "No logs found for the current running applications.";
+			}
+			throw error;
+		}
 	}
 }

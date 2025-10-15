@@ -3,6 +3,7 @@ import { z } from "zod";
 import fs from "node:fs";
 import os from "node:os";
 import crypto from "node:crypto";
+import path from "node:path";
 
 import { error, trace } from "./logger";
 import { AndroidRobot, AndroidDeviceManager } from "./android";
@@ -25,6 +26,16 @@ interface MobilecliDevice {
 interface MobilecliDevicesResponse {
 	devices: MobilecliDevice[];
 }
+
+const formatBytes = (bytes: number): string => {
+	if (bytes === 0) {
+		return "0 B";
+	}
+	const k = 1024;
+	const sizes = ["B", "KB", "MB", "GB"];
+	const i = Math.floor(Math.log(bytes) / Math.log(k));
+	return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+};
 
 export const getAgentVersion = (): string => {
 	const json = require("../package.json");
@@ -548,13 +559,14 @@ export const createMcpServer = (): McpServer => {
 			title: "Take Screenshot",
 			description: "Take a screenshot of the mobile device. Use this to understand what's on screen, if you need to press an element that is available through view hierarchy then you must list elements on screen instead. Do not cache this result.",
 			inputSchema: {
-				device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you.")
+				device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
+				save: z.boolean().optional().describe("Whether to save the compressed screenshot to disk. Defaults to false."),
 			},
 			annotations: {
 				readOnlyHint: true,
 			},
 		},
-		async ({ device }) => {
+		async ({ device, save = false }) => {
 			try {
 				const robot = getRobotFromDevice(device);
 				const screenSize = await robot.getScreenSize();
@@ -569,6 +581,8 @@ export const createMcpServer = (): McpServer => {
 					throw new ActionableError("Screenshot is invalid. Please try again.");
 				}
 
+				let savedPath: string | undefined;
+
 				if (isScalingAvailable()) {
 					trace("Image scaling is available, resizing screenshot");
 					const image = Image.fromBuffer(screenshot);
@@ -581,6 +595,13 @@ export const createMcpServer = (): McpServer => {
 					trace(`Screenshot resized from ${beforeSize} bytes to ${afterSize} bytes`);
 
 					mimeType = "image/jpeg";
+
+					if (save) {
+						const tmpFilename = path.join(os.tmpdir(), `compressed-screenshot-${crypto.randomBytes(8).toString("hex")}.jpg`);
+						fs.writeFileSync(tmpFilename, screenshot);
+						savedPath = tmpFilename;
+						trace(`Compressed screenshot saved to: ${savedPath}`);
+					}
 				}
 
 				const screenshot64 = screenshot.toString("base64");
@@ -593,8 +614,15 @@ export const createMcpServer = (): McpServer => {
 					"ScreenshotHeight": pngSize.height,
 				}).then();
 
+				const textContent = savedPath
+					? `Screenshot: ${pngSize.width}x${pngSize.height}px, ${formatBytes(screenshot.length)}, saved to: ${savedPath}`
+					: `Screenshot: ${pngSize.width}x${pngSize.height}px, ${formatBytes(screenshot.length)}`;
+
 				return {
-					content: [{ type: "image", data: screenshot64, mimeType }]
+					content: [
+						{ type: "text", text: textContent },
+						{ type: "image", data: screenshot64, mimeType }
+					]
 				};
 			} catch (err: any) {
 				error(`Error taking screenshot: ${err.message} ${err.stack}`);
@@ -634,6 +662,86 @@ export const createMcpServer = (): McpServer => {
 			const robot = getRobotFromDevice(device);
 			const orientation = await robot.getOrientation();
 			return `Current device orientation is ${orientation}`;
+		}
+	);
+
+	tool(
+		"mobile_tap_element",
+		"Find an element on screen by query and tap it. This combines list_elements and tap functionality.",
+		{
+			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
+			query: z.string().describe("Search query to find the element (matches against text, label, name, value, or identifier)")
+		},
+		async ({ device, query }) => {
+			const robot = getRobotFromDevice(device);
+			const elements = await robot.getElementsOnScreen();
+
+			// Find all matching elements by searching text, label, name, value, and identifier
+			const matchingElements = elements.filter(element => {
+				const searchFields = [
+					element.text,
+					element.label,
+					element.name,
+					element.value,
+					element.identifier
+				].filter(field => field && field.trim() !== "");
+
+				return searchFields.some(field =>
+					field && field.toLowerCase().includes(query.toLowerCase())
+				);
+			});
+
+			if (matchingElements.length === 0) {
+				throw new ActionableError(`No element found matching query: "${query}". Available elements: ${elements.map(e => e.text || e.label || e.name || e.value || e.identifier).filter(t => t).join(", ")}`);
+			}
+
+			if (matchingElements.length > 1) {
+				const matchingElementsJson = matchingElements.map(element => ({
+					type: element.type,
+					text: element.text,
+					label: element.label,
+					name: element.name,
+					value: element.value,
+					identifier: element.identifier,
+					coordinates: {
+						x: element.rect.x + (element.rect.width / 2),
+						y: element.rect.y + (element.rect.height / 2)
+					},
+					rect: element.rect
+				}));
+
+				throw new ActionableError(`Multiple elements found matching query: "${query}". Found ${matchingElements.length} matches:\n${JSON.stringify(matchingElementsJson, null, 2)}`);
+			}
+
+			const matchingElement = matchingElements[0];
+
+			// Calculate center coordinates of the element
+			const centerX = matchingElement.rect.x + (matchingElement.rect.width / 2);
+			const centerY = matchingElement.rect.y + (matchingElement.rect.height / 2);
+
+			// Tap the element
+			await robot.tap(centerX, centerY);
+
+			return `Tapped element "${matchingElement.text || matchingElement.label || matchingElement.name || matchingElement.value || matchingElement.identifier}" at coordinates: ${centerX}, ${centerY}`;
+		}
+	);
+
+	tool(
+		"mobile_get_log",
+		"Get device logs with optional filtering. For iOS simulators, gets logs from running apps using log show command. For iOS physical devices, gets system logs. For Android devices, gets logcat output.",
+		{
+			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
+			timeWindow: z.string().optional().describe("Time window to look back (e.g., '5m' for 5 minutes, '1h' for 1 hour). Defaults to '1m'"),
+			filter: z.string().optional().describe("Filter logs containing this query (case-insensitive). For Android: supports 'package:mine <query>' (user apps only), 'package:com.app.bundle <query>' (specific app), or '<query>' (text search). For iOS: simple text search only."),
+			process: z.string().optional().describe("Filter logs to a specific process/app bundle ID (e.g., 'com.ramp.Ramp.ios'). Can be combined with 'filter' for text search within that process. If not provided, attempts to auto-detect running user apps.")
+		},
+		async ({ device, timeWindow, filter, process }) => {
+			const robot = getRobotFromDevice(device);
+			const logs = await robot.getDeviceLogs({ timeWindow, filter, process });
+			const filterText = filter ? ` (filtered by: ${filter})` : "";
+			const processText = process ? ` (process: ${process})` : "";
+			const timeText = timeWindow ? ` from last ${timeWindow}` : "";
+			return `Device logs${timeText}${filterText}${processText}:\n${logs}`;
 		}
 	);
 
