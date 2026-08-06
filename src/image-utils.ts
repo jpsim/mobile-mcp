@@ -76,7 +76,7 @@ export class ImageTransformer {
 				args.push("-s", "formatOptions", this.qualityToSips(this.jpegOptions.quality));
 			}
 
-			args.push("-Z", `${this.newWidth}`);
+			args.push("--resampleWidth", `${this.newWidth}`);
 			args.push("--out", outputFile);
 			args.push(inputFile);
 
